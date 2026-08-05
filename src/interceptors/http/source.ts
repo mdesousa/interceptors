@@ -130,7 +130,25 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
           }
 
           if (requestParser) {
-            requestParser.execute(toBuffer(chunk))
+            try {
+              requestParser.execute(toBuffer(chunk))
+            } catch (error) {
+              /**
+               * @note The parser rejected the written bytes (e.g. data
+               * after a `Connection: close` exchange). A throw here is
+               * an uncaught exception in a socket listener and crashes
+               * the process, so end the observation of this connection
+               * instead. The consumer owns the socket and surfaces its
+               * own protocol errors.
+               */
+              httpLogger.verbose(
+                'request parser error, stopping HTTP parsing: %o',
+                error
+              )
+              requestParser.free()
+              requestParser = undefined
+              isHttpConnection = false
+            }
             return
           }
 
@@ -354,8 +372,35 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
                         },
                       })
 
+                      const onResponseData = (chunk: Buffer) => {
+                        try {
+                          responseParser.execute(chunk)
+                        } catch (error) {
+                          /**
+                           * @note The parser rejected the server bytes
+                           * (e.g. data after a `Connection: close`
+                           * response; llhttp's `HPE_CLOSED_CONNECTION`).
+                           * A throw here is an uncaught exception in a
+                           * socket listener and crashes the process, so
+                           * end the observation of this connection
+                           * instead: the response has been delivered on
+                           * the raw socket regardless, and the client
+                           * handles the protocol error itself. Uncork
+                           * the reads in case the parser died before
+                           * the "response" listeners settled, so the
+                           * client is never starved of the response.
+                           */
+                          httpLogger.verbose(
+                            'response parser error, stopping HTTP parsing: %o',
+                            error
+                          )
+                          realSocket.off('data', onResponseData)
+                          responseParser.free()
+                          socketController.uncorkReads()
+                        }
+                      }
                       realSocket
-                        .on('data', (chunk) => responseParser.execute(chunk))
+                        .on('data', onResponseData)
                         .on('close', () => responseParser.free())
                     }
                   },
@@ -412,7 +457,27 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
           })
 
           // Forward the first frame to the parser.
-          requestParser.execute(toBuffer(chunk))
+          try {
+            requestParser.execute(toBuffer(chunk))
+          } catch (error) {
+            /**
+             * @note The first frame looked like HTTP (a known method
+             * token) but the parser rejected it. Treat the connection
+             * like a non-HTTP one — decline it so it passes through to
+             * the actual server — rather than throwing in a socket
+             * listener, which crashes the process.
+             */
+            httpLogger.verbose(
+              'request parser error on the first frame, declining: %o',
+              error
+            )
+            requestParser.free()
+            requestParser = undefined
+            isHttpConnection = false
+            if (socketController['readyState'] === SocketController.PENDING) {
+              socketController.decline()
+            }
+          }
         })
 
         socket.on('close', () => requestParser?.free())
