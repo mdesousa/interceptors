@@ -322,8 +322,30 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
                        */
                       socketController.corkReads()
 
+                      /**
+                       * @note Observe this exchange's response only. The
+                       * parser is detached from the (kept-alive) connection
+                       * once the response message completes. A parser left
+                       * on the socket would keep parsing the responses of
+                       * the exchanges that follow and report them as this
+                       * exchange's.
+                       */
+                      let responseStatus: number | undefined
+                      let detached = false
+                      const detachResponseParser = () => {
+                        if (detached) {
+                          return
+                        }
+                        detached = true
+                        realSocket
+                          .off('data', onResponseData)
+                          .off('close', onRealSocketClose)
+                        responseParser.free()
+                      }
+
                       const responseParser = new HttpResponseParser({
                         onResponse: async (response) => {
+                          responseStatus = response.status
                           httpLogger.verbose(
                             'HTTP response parser parsed: %d %s',
                             response.status,
@@ -370,6 +392,21 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
                             }
                           }
                         },
+                        onMessageComplete: () => {
+                          /**
+                           * @note Informational responses (other than "101
+                           * Switching Protocols") are followed by the final
+                           * response on the same connection: keep parsing.
+                           * The parser is still executing here; free it
+                           * once `execute()` has returned.
+                           */
+                          if (
+                            responseStatus != null &&
+                            (responseStatus >= 200 || responseStatus === 101)
+                          ) {
+                            queueMicrotask(detachResponseParser)
+                          }
+                        },
                       })
 
                       const onResponseData = (chunk: Buffer) => {
@@ -394,14 +431,28 @@ export class NodeHttpRequestSource extends Interceptor<HttpRequestEventMap> {
                             'response parser error, stopping HTTP parsing: %o',
                             error
                           )
-                          realSocket.off('data', onResponseData)
-                          responseParser.free()
+                          detachResponseParser()
+                          socketController.uncorkReads()
+                        }
+                      }
+
+                      /**
+                       * @note The connection closed. If it closed before a
+                       * response was parsed, there is nothing left to gate:
+                       * uncork the reads so the buffered end-of-stream and
+                       * "close" reach the client, which then reports the
+                       * premature close (e.g. "socket hang up") instead of
+                       * waiting forever for a response that never comes.
+                       */
+                      const onRealSocketClose = () => {
+                        detachResponseParser()
+                        if (responseStatus == null) {
                           socketController.uncorkReads()
                         }
                       }
                       realSocket
                         .on('data', onResponseData)
-                        .on('close', () => responseParser.free())
+                        .on('close', onRealSocketClose)
                     }
                   },
                 },

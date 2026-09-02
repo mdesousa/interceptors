@@ -1144,6 +1144,27 @@ export class TcpSocketController extends SocketController {
       return
     }
 
+    /**
+     * @note Node.js destroys a socket before emitting its "close": the
+     * listeners see `destroyed === true` and `writable === false`.
+     * Consumers pooling idle sockets rely on that — `http.Agent` only
+     * evicts an unwritable socket from its free pool and skips destroyed
+     * ones on reuse. A bare "close" on a live client socket would leave
+     * the dead connection in the pool, and the next request written to
+     * it would hang forever.
+     */
+    if (!this.socket.destroyed) {
+      this.socket.destroy()
+
+      /**
+       * @note With its own (not swapped) handle intact, the destroy
+       * machinery of the client socket emits "close" by itself.
+       */
+      if (!this.#realHandleSwapped) {
+        return
+      }
+    }
+
     this.socket.emit('close', hadError)
   }
 

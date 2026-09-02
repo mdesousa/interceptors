@@ -105,7 +105,10 @@ export class HttpRequestParser extends HttpParser<1> {
 export class HttpResponseParser extends HttpParser<2> {
   #responseBodyStream?: Readable | null
 
-  constructor(options: { onResponse: (response: Response) => void }) {
+  constructor(options: {
+    onResponse: (response: Response) => void
+    onMessageComplete?: () => void
+  }) {
     super(2, {
       onHeadersComplete: ({
         rawHeaders,
@@ -139,6 +142,7 @@ export class HttpResponseParser extends HttpParser<2> {
       },
       onMessageComplete: () => {
         this.#responseBodyStream?.push(null)
+        options.onMessageComplete?.()
       },
     })
   }
